@@ -1,0 +1,5 @@
+build/
+filepilot.keystore
+filepilot.pass
+*.apk
+*.log
