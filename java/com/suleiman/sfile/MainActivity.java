@@ -5,6 +5,7 @@ import android.app.AlertDialog;
 import android.app.ProgressDialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
@@ -34,6 +35,7 @@ import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.BaseAdapter;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.GridView;
@@ -42,6 +44,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ScrollView;
+import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -650,6 +653,7 @@ public class MainActivity extends Activity {
         selRow2.addView(smallBtn("Copy", v -> selectionCopy(false)));
         selRow2.addView(smallBtn("Cut", v -> selectionCopy(true)));
         selRow2.addView(smallBtn("Share", v -> shareSelected()));
+        selRow2.addView(smallBtn("Zip", v -> { List<File> p = selectedFiles(); if (p.isEmpty()) toast("Nothing selected"); else showCompressDialog(p); }));
         installSelBtn = smallBtn("Install", v -> installSelected());
         selRow2.addView(installSelBtn);
         selRow2.addView(smallBtn("Del", v -> deleteSelected()));
@@ -1209,6 +1213,13 @@ public class MainActivity extends Activity {
         else {
             acts.add(Mime.isArchive(f) ? "Open archive" : "Open");
             acts.add("Open with…");
+            if (Mime.isArchive(f)) {
+                acts.add("Extract here");
+                acts.add("Extract to " + archiveFolderName(f) + "/");
+            }
+            acts.add("Compress to *.zip");
+            acts.add("Compress to *.7z");
+            acts.add("Compress…");
             acts.add("Select");
             acts.add("Copy");
             acts.add("Cut");
@@ -1226,6 +1237,11 @@ public class MainActivity extends Activity {
                 if (f.isDirectory()) { toast("Only files can be opened elsewhere"); return; }
                 openWith(f);
             }
+            else if ("Extract here".equals(a)) extractArchive(f, currentDir, null);
+            else if (a.startsWith("Extract to ")) extractArchive(f, new File(currentDir, archiveFolderName(f)), null);
+            else if ("Compress to *.zip".equals(a)) compressQuick(Collections.singletonList(f), "zip");
+            else if ("Compress to *.7z".equals(a)) compressQuick(Collections.singletonList(f), "7z");
+            else if ("Compress…".equals(a)) showCompressDialog(Collections.singletonList(f));
             else if ("Select".equals(a)) { setSelectionMode(true); toggleSelect(f); }
             else if ("Copy".equals(a)) copyTargets(Collections.singletonList(f), false);
             else if ("Cut".equals(a)) copyTargets(Collections.singletonList(f), true);
@@ -1240,6 +1256,224 @@ public class MainActivity extends Activity {
             else if ("Restore".equals(a)) restoreFromTrash(f);
             else if ("Delete permanently".equals(a)) confirmDeletePermanent(f);
         }).show();
+    }
+
+    // ------------------------------------------------- compress / extract archives
+
+    private static final String[] ARCH_LEVELS = {"No compression", "Fastest", "Fast", "Normal", "Maximum", "Ultra"};
+    private static final int[] ARCH_LEVEL_VALUES = {0, 1, 3, 5, 7, 9};
+    private static final String[] ARCH_SPLITS = {"No", "1 MB", "10 MB", "100 MB", "1 GB"};
+    private static final long[] ARCH_SPLIT_VALUES = {0, 1L << 20, 10L << 20, 100L << 20, 1L << 30};
+
+    private String archiveFolderName(File f) {
+        String n = f.getName();
+        String lower = n.toLowerCase(Locale.US);
+        for (String s : new String[]{".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tar", ".zip", ".rar", ".7z", ".gz", ".bz2", ".xz"}) {
+            if (lower.endsWith(s)) return n.substring(0, n.length() - s.length());
+        }
+        int dot = n.lastIndexOf('.');
+        return dot > 0 ? n.substring(0, dot) : n;
+    }
+
+    private String defaultArchiveName(List<File> src, String fmt) {
+        if (src.size() == 1) {
+            File f = src.get(0);
+            if (f.isDirectory()) return f.getName() + "." + fmt;
+            String n = f.getName();
+            int dot = n.lastIndexOf('.');
+            return (dot > 0 ? n.substring(0, dot) : n) + "." + fmt;
+        }
+        File d = currentDir != null ? currentDir : Environment.getExternalStorageDirectory();
+        return d.getName() + "." + fmt;
+    }
+
+    private void extractArchive(final File f, final File target, final String password) {
+        final ProgressDialog pd = busy("Extracting…");
+        new Thread(() -> {
+            final Archives.Result r = Archives.extract(f, target, null, password);
+            runOnUiThread(() -> {
+                dismiss(pd);
+                boolean needPw = false;
+                for (String e : r.errors) {
+                    String el = e.toLowerCase(Locale.US);
+                    if (el.contains("passwordrequired") || el.contains("password") || el.contains("encrypted")) needPw = true;
+                }
+                if (needPw && password == null && r.files == 0) { askArchivePassword(f, target); return; }
+                if (r.files == 0 && r.dirs == 0 && r.failed > 0) {
+                    toast("Extract failed: " + (r.errors.isEmpty() ? "error" : r.errors.get(0)));
+                } else {
+                    toast(r.summary());
+                }
+                refresh();
+            });
+        }).start();
+    }
+
+    private void askArchivePassword(final File f, final File target) {
+        final EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        input.setHint("Archive password");
+        new AlertDialog.Builder(this).setTitle("Password required")
+                .setMessage(f.getName() + " is encrypted. Enter the password to extract.")
+                .setView(input)
+                .setPositiveButton("Extract", (d, w) -> extractArchive(f, target, input.getText().toString()))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void compressQuick(List<File> src, String fmt) {
+        File dest = new File(currentDir != null ? currentDir : Environment.getExternalStorageDirectory(),
+                defaultArchiveName(src, fmt));
+        runCompress(src, dest, fmt, 5, null, 0, false);
+    }
+
+    /** One-shot flag: the compress dialog sets it when "separate archives" is checked. */
+    private final java.util.concurrent.atomic.AtomicBoolean separateArchives = new java.util.concurrent.atomic.AtomicBoolean(false);
+    /** Set by the progress dialog's Cancel; checked between files by the compress callback. */
+    private final java.util.concurrent.atomic.AtomicBoolean compressCancelled = new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    private void runCompress(final List<File> src, final File dest, final String fmt, final int level,
+                             final String password, final long split, final boolean deleteSource) {
+        final ProgressDialog pd = busy("Compressing…");
+        compressCancelled.set(false);
+        pd.setCancelable(true);
+        pd.setButton(DialogInterface.BUTTON_NEGATIVE, "Cancel", (d, w) -> compressCancelled.set(true));
+        pd.setOnCancelListener(d -> compressCancelled.set(true));
+        new Thread(() -> {
+            int total = 0;
+            String err = null;
+            try {
+                List<List<File>> batches = new ArrayList<>();
+                if (src.size() > 1 && separateArchives.getAndSet(false)) {
+                    for (File f : src) batches.add(Collections.singletonList(f));
+                } else {
+                    batches.add(src);
+                }
+                for (List<File> b : batches) {
+                    File d = batches.size() == 1 ? dest
+                            : new File(dest.getParentFile(), defaultArchiveName(b, fmt));
+                    if (d.exists() && !d.delete()) throw new IOException("Cannot overwrite " + d.getName());
+                    Archives.CompressOpts o = new Archives.CompressOpts();
+                    o.format = fmt; o.level = level; o.password = password; o.splitBytes = split;
+                    final ProgressDialog pdlg = pd;
+                    total += Archives.compress(b, d, o, (filesDone, bytesDone) -> {
+                        if (compressCancelled.get()) throw new RuntimeException("Cancelled");
+                        runOnUiThread(() -> { if (pdlg.isShowing()) pdlg.setMessage("Compressing… " + filesDone + " files"); });
+                    });
+                    if (deleteSource) for (File f : b) deleteRecursive(f);
+                }
+            } catch (Throwable t) {
+                err = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+            }
+            if (compressCancelled.get()) {
+                if (dest.exists() && !dest.getName().endsWith(".001")) dest.delete();
+                File v1 = new File(dest.getParentFile(), dest.getName() + ".001");
+                if (v1.exists()) for (File part : dest.getParentFile().listFiles(
+                        (dir, n) -> n.startsWith(dest.getName() + "."))) part.delete();
+            }
+            final String e = err;
+            final int done = total;
+            runOnUiThread(() -> {
+                dismiss(pd);
+                if (compressCancelled.get()) toast("Compression cancelled");
+                else if (e != null) toast("Compress failed: " + e);
+                else toast("Archive created — " + done + " file" + (done == 1 ? "" : "s"));
+                refresh();
+            });
+        }).start();
+    }
+
+    private void showCompressDialog(final List<File> src) {
+        File dir = currentDir != null ? currentDir : Environment.getExternalStorageDirectory();
+        ScrollView sc = new ScrollView(this);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(16);
+        box.setPadding(pad, pad, pad, pad);
+        sc.addView(box);
+
+        box.addView(fieldLabel("Archive:"));
+        final EditText name = new EditText(this);
+        name.setSingleLine(true);
+        name.setText(defaultArchiveName(src, "7z"));
+        box.addView(name);
+
+        box.addView(fieldLabel("Archive format:"));
+        final Spinner fmt = new Spinner(this);
+        fmt.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, Archives.COMPRESS_FORMATS));
+        box.addView(fmt);
+
+        box.addView(fieldLabel("Compression level:"));
+        final Spinner level = new Spinner(this);
+        level.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, ARCH_LEVELS));
+        level.setSelection(3);
+        box.addView(level);
+
+        box.addView(fieldLabel("Split into volumes:"));
+        final Spinner split = new Spinner(this);
+        split.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, ARCH_SPLITS));
+        box.addView(split);
+
+        final LinearLayout encRow = new LinearLayout(this);
+        encRow.setOrientation(LinearLayout.VERTICAL);
+        encRow.addView(fieldLabel("Encryption:"));
+        final Spinner enc = new Spinner(this);
+        enc.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
+                new String[]{"None", "Data (AES-256)"}));
+        encRow.addView(enc);
+        encRow.addView(fieldLabel("Password:"));
+        final EditText pw = new EditText(this);
+        pw.setSingleLine(true);
+        pw.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        pw.setHint("Enter password");
+        encRow.addView(pw);
+        box.addView(encRow);
+
+        final CheckBox delSrc = new CheckBox(this);
+        delSrc.setText("Delete source files after compression");
+        delSrc.setTextSize(13);
+        box.addView(delSrc);
+
+        final CheckBox sep = new CheckBox(this);
+        sep.setText("Create separate archive for each file");
+        sep.setTextSize(13);
+        sep.setEnabled(src.size() > 1);
+        if (src.size() <= 1) sep.setText("Create separate archive  (needs several files)");
+        box.addView(sep);
+
+        // encryption only exists in 7z; hide the row for other formats
+        fmt.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                encRow.setVisibility("7z".equals(Archives.COMPRESS_FORMATS[pos]) ? View.VISIBLE : View.GONE);
+            }
+            @Override public void onNothingSelected(AdapterView<?> p) { }
+        });
+
+        new AlertDialog.Builder(this).setTitle("Create archive")
+                .setView(sc)
+                .setPositiveButton("OK", (d, w) -> {
+                    String fmtSel = Archives.COMPRESS_FORMATS[(int) fmt.getSelectedItemId()];
+                    int lvl = ARCH_LEVEL_VALUES[level.getSelectedItemPosition()];
+                    String p = encRow.getVisibility() == View.VISIBLE ? pw.getText().toString() : null;
+                    if (p != null && p.isEmpty()) p = null;
+                    long sp = ARCH_SPLIT_VALUES[split.getSelectedItemPosition()];
+                    String nm = name.getText().toString().trim();
+                    if (nm.isEmpty()) { toast("Enter an archive name"); return; }
+                    File dest = new File(dir, nm);
+                    if (dest.exists()) { toast("A file with that name exists"); return; }
+                    separateArchives.set(sep.isChecked());
+                    runCompress(src, dest, fmtSel, lvl, p, sp, delSrc.isChecked());
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private TextView fieldLabel(String s) {
+        TextView t = new TextView(this);
+        t.setText(s);
+        t.setTextColor(C_SUB); t.setTextSize(11); t.setAllCaps(true); t.setLetterSpacing(0.08f);
+        t.setPadding(0, dp(10), 0, dp(2));
+        return t;
     }
 
     // -------------------------------------------------- clipboard / multi-select

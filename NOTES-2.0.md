@@ -51,3 +51,67 @@
 - ./build.sh (aapt2 -> ecj(Java17) -> d8 -> zip -> zipalign -> apksigner).
   versionCode=11, versionName=2.0, signed with filepilot.keystore.
 - Installed and verified on the phone (silent same-signature update).
+
+## GitHub + F-Droid (Dec 11)
+- GitHub: https://github.com/seemo20013043309-del/sfile (public, MIT LICENSE,
+  README). Release v2.0 with app.apk asset:
+  https://github.com/seemo20013043309-del/sfile/releases/tag/v2.0
+  Keystore + filepilot.pass stay out of the repo (.gitignore).
+- F-Droid: self-hosted repo built with fdroidserver 2.4.6 in
+  /root/.buddy/work/chats/hi-397b95/fdroid-repo (config.yml + repo-keystore.jks
+  kept OUT of git; repo key pass: sfile-repo-2026, also in that config).
+  Published to https://github.com/seemo20013043309-del/sfile-fdroid with GitHub
+  Pages. Client add URL:
+  https://seemo20013043309-del.github.io/sfile-fdroid/repo
+  Index fingerprint SHA-256:
+  1F 4C 5A 05 FE FF 8E C3 F0 C8 A1 81 EE A3 62 49 A8 93 18 94 E1 BA A7 E4 0E 1B D3 FF 45 60 C5 EC
+- Serving verified (index.jar / app.apk / index-v1.json all HTTP 200); index.jar
+  uses SHA-1 JAR sigs on purpose (same as f-droid.org, old-client compat) —
+  desktop JDK refuses to verify it, Android clients accept it.
+- Rebuild flow after a release: ./build.sh in filepilot, copy build/app.apk into
+  fdroid-repo/repo/, bump metadata CurrentVersionCode, run
+  `JAVA_HOME=/usr/lib/jvm/java-17-openjdk PATH=/usr/lib/jvm/java-17-openjdk/bin:$PATH
+  ANDROID_HOME=/opt/android-sdk FDROID_KEY_STORE_PASS=sfile-repo-2026
+  FDROID_KEY_PASS=sfile-repo-2026 fdroid update` in fdroid-repo, commit, push
+  (Pages auto-deploys). fdroidserver pinned to Java 17 via java_paths in
+  config.yml — Java 21 JVMs die on this device (W^X).
+- Official f-droid.org inclusion NOT done: needs an fdroiddata merge request,
+  a buildserver-compatible recipe for build.sh, and review. Open item.
+
+## 2.1 — archive engine (compress + extract), Dec 11
+- Archives.java: full ZArchiver-style feature set on the existing jars plus a
+  commons-compress upgrade 1.20 -> 1.25.0.
+  - 1.20 CANNOT write encrypted 7z: AES256SHA256Decoder is built with an empty
+    acceptable-options array, so any SevenZMethodConfiguration options object
+    throws IllegalArgumentException. Write-side AES needs the password
+    constructor `new SevenZOutputFile(file, char[])` (added in 1.22); it
+    auto-prepends AES256SHA256 to whatever LZMA2 level you set via
+    setContentMethods. Read side: `new SevenZFile(file, char[])`.
+  - Split volumes: compress() chunks the finished archive into .NNN volumes and
+    deletes the whole file; extract()/list() merge .001... volumes into a temp
+    file. Two bugs found by the test suite and fixed:
+    1. mergeSplit built base names by stripping 4 chars (".001") then appending
+       "%03d" with no dot -> looked for "split.7z001". Now strips 3.
+    2. kind() on a merged temp (or any *.001) returned "" -> extract silently
+       did nothing. kind() is now split-aware and falls back to magic-byte
+       sniffing (7z/zip/rar/gz/bz2/xz/tar).
+  - Extract aborts the whole archive on the first entry error (rethrow, was
+    continue-per-entry) so a wrong password extracts no data. 7z 0-byte entries
+    still extract under a wrong password — they carry no encrypted stream; the
+    test asserts no non-empty file comes out.
+- MainActivity: long-press menu gains Compress to *.zip / *.7z / Compress…
+  (dialog: name, format 7z/zip/tar/tar.gz/tar.bz2/tar.xz, level, split volumes,
+  AES-256 encryption + password for 7z, delete-source, separate-archives),
+  selection bar "Zip" button, Extract here / Extract to <name>/ for archives,
+  password prompt for encrypted 7z/rar.
+- Progress dialog now has Cancel (compressCancelled flag -> callback throws at
+  the next file boundary; partial archive deleted). Found because back did
+  nothing while a 2.6 GB compression ran.
+- Tests: /tmp/jt2 (ecj, Java 17 runtime), 13/13 PASS — roundtrips vs p7zip both
+  directions (incl. AES-256 ultra + password), zip levels, tar family, split
+  merge roundtrip, wrong/no password behavior.
+- Phone verification (2.1, versionCode 12): compress sfile-test folder via
+  long-press menu -> sfile-test.7z created; Extract here -> files restored
+  (sizes + mtimes correct); crash buffer clean.
+- Known quirk: Buddy's type_text cannot enter password fields (a11y blocks
+  masked fields) — not an app bug; passwords are typed by the user.
