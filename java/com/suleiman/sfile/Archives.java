@@ -178,11 +178,21 @@ public final class Archives {
             List<Entry> out = new ArrayList<>();
             String k = kind(f);
             if (k.equals("zip")) {
-                try (ZipFile z = new ZipFile(f)) {
-                    Enumeration<? extends ZipEntry> en = z.entries();
-                    while (en.hasMoreElements()) {
-                        ZipEntry e = en.nextElement();
-                        out.add(new Entry(e.getName(), e.getSize(), e.isDirectory()));
+                // ZipFile refuses method-99 (WinZip AES) entries — use our own central-directory
+                // reader whenever the archive is encrypted.
+                if (zipHasEncryptedEntries(f)) {
+                    try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r")) {
+                        for (ZipCdEntry e : readCentralDir(raf)) {
+                            out.add(new Entry(e.name, e.uncompSize, e.name.endsWith("/")));
+                        }
+                    }
+                } else {
+                    try (ZipFile z = new ZipFile(f)) {
+                        Enumeration<? extends ZipEntry> en = z.entries();
+                        while (en.hasMoreElements()) {
+                            ZipEntry e = en.nextElement();
+                            out.add(new Entry(e.getName(), e.getSize(), e.isDirectory()));
+                        }
                     }
                 }
             } else if (k.equals("rar")) {
@@ -326,7 +336,17 @@ public final class Archives {
             for (int i = 0; i < count; i++) {
                 if (u32(raf, cd) != 0x02014b50L) return false;
                 if ((u16(raf, cd + 8) & 1) != 0) return true;
+                // WinZip AES entries carry extra field 0x9901 and no flag bit 0 (AE spec)
                 int nameLen = u16(raf, cd + 28), extraLen = u16(raf, cd + 30), commentLen = u16(raf, cd + 32);
+                raf.seek(cd + 46 + nameLen);
+                byte[] ex = new byte[extraLen];
+                raf.readFully(ex);
+                for (int x = 0; x + 4 <= ex.length; ) {
+                    int id = (ex[x] & 0xFF) | ((ex[x + 1] & 0xFF) << 8);
+                    int len = (ex[x + 2] & 0xFF) | ((ex[x + 3] & 0xFF) << 8);
+                    if (id == 0x9901) return true;
+                    x += 4 + len;
+                }
                 cd += 46 + nameLen + extraLen + commentLen;
             }
         }
@@ -470,14 +490,16 @@ public final class Archives {
             raf.readFully(salt);
             byte[] pv = new byte[2];
             raf.readFully(pv);
+            byte[] dk = pbkdf2Sha1(password, salt, 1000, keyLen * 2 + 2);
+            // 2-byte password verification: clean "wrong password" instead of corrupt-stream errors
+            if (dk[keyLen * 2] != pv[0] || dk[keyLen * 2 + 1] != pv[1]) throw new IOException("Wrong password");
+            byte[] aesKey = new byte[keyLen];
+            System.arraycopy(dk, 0, aesKey, 0, keyLen);
             long encStart = dataOff + saltLen + 2;
             long encLen = e.compSize - saltLen - 2 - 10; // 10 = HMAC-SHA1 auth code
             byte[] enc = new byte[(int) encLen];
             raf.seek(encStart);
             raf.readFully(enc);
-            byte[] dk = pbkdf2Sha1(password, salt, 1000, keyLen * 2 + 2);
-            byte[] aesKey = new byte[keyLen];
-            System.arraycopy(dk, 0, aesKey, 0, keyLen);
             byte[] plain = aesCtrDecrypt(aesKey, enc);
             InputStream src = new ByteArrayInputStream(plain);
             if (method == 8) src = new java.util.zip.InflaterInputStream(src, new java.util.zip.Inflater(true));
@@ -808,7 +830,8 @@ public final class Archives {
     public static int compress(List<File> src, File dest, CompressOpts o, CompressProgress cb) throws Exception {
         int count;
         if ("7z".equals(o.format)) count = write7z(src, dest, o, cb);
-        else if ("zip".equals(o.format)) count = writeZip(src, dest, o, cb);
+        else if ("zip".equals(o.format)) count = o.password != null && o.password.length() > 0
+                ? writeZipEncrypted(src, dest, o, cb) : writeZip(src, dest, o, cb);
         else if (o.format.startsWith("tar")) count = writeTar(src, dest, o, cb);
         else if (isSingleCompressor(o.format)) count = writeCompressed(src, dest, o, cb);
         else throw new IOException("Unknown format: " + o.format);
@@ -948,6 +971,192 @@ public final class Archives {
         }
         if (cb != null) cb.onFile(count, 0);
         return count;
+    }
+
+    // -------------------------------------------------- encrypted zip (WinZip AES)
+
+    private static final class ZipItem { final File f; final String name; ZipItem(File f, String name) { this.f = f; this.name = name; } }
+
+    private static void collectZipItems(File f, String inside, List<ZipItem> out) {
+        if (f.isDirectory()) {
+            out.add(new ZipItem(f, inside.endsWith("/") ? inside : inside + "/"));
+            File[] kids = f.listFiles();
+            if (kids != null) for (File k : kids) collectZipItems(k, inside + "/" + k.getName(), out);
+        } else out.add(new ZipItem(f, inside));
+    }
+
+    private static final int ZIP_AES_EXTRA_LEN = 11;   // 0x9901 header + version(2) vendor(2) strength(1) method(2)
+
+    private static byte[] zipAesExtra() {
+        byte[] e = new byte[ZIP_AES_EXTRA_LEN];
+        e[0] = (byte) 0x01; e[1] = (byte) 0x99;          // header id 0x9901
+        e[2] = 7; e[3] = 0;                              // data size
+        e[4] = 2; e[5] = 0;                              // version 2 (AE-2: CRC fields are dummies)
+        e[6] = 'A'; e[7] = 'E';                          // vendor
+        e[8] = 3;                                        // strength: AES-256
+        e[9] = 8; e[10] = 0;                             // real method: deflate
+        return e;
+    }
+
+    private static int dosTime(long ms) {
+        java.util.Calendar c = java.util.Calendar.getInstance();
+        c.setTimeInMillis(ms);
+        return (c.get(java.util.Calendar.HOUR_OF_DAY) << 11) | (c.get(java.util.Calendar.MINUTE) << 5) | (c.get(java.util.Calendar.SECOND) / 2);
+    }
+
+    private static int dosDate(long ms) {
+        java.util.Calendar c = java.util.Calendar.getInstance();
+        c.setTimeInMillis(ms);
+        return ((c.get(java.util.Calendar.YEAR) - 1980) << 9) | ((c.get(java.util.Calendar.MONTH) + 1) << 5) | c.get(java.util.Calendar.DAY_OF_MONTH);
+    }
+
+    /** Streaming WinZip AES-CTR: 128-bit little-endian counter starting at 1, HMAC over ciphertext. */
+    private static final class ZipAesCtr {
+        final javax.crypto.Cipher c;
+        final javax.crypto.Mac mac;
+        long block = 1;
+        final byte[] cb = new byte[16];
+        ZipAesCtr(byte[] key, javax.crypto.Mac mac) throws Exception {
+            c = javax.crypto.Cipher.getInstance("AES/ECB/NoPadding");
+            c.init(javax.crypto.Cipher.ENCRYPT_MODE, new javax.crypto.spec.SecretKeySpec(key, "AES"));
+            this.mac = mac;
+        }
+        void process(byte[] data, int len, OutputStream out) throws Exception {
+            int off = 0;
+            while (off < len) {
+                for (int i = 0; i < 8; i++) cb[i] = (byte) ((block >>> (8 * i)) & 0xFF);
+                for (int i = 8; i < 16; i++) cb[i] = 0;
+                byte[] ks = c.update(cb);
+                int take = Math.min(16, len - off);
+                for (int i = 0; i < take; i++) data[off + i] ^= ks[i];
+                mac.update(data, off, take);
+                out.write(data, off, take);
+                off += take; block++;
+            }
+        }
+    }
+
+    /**
+     * Write a zip encrypted with WinZip AES-256 (AE-2): PBKDF2-SHA1 (1000 iters) per entry,
+     * AES-CTR on the deflated data, HMAC-SHA1 auth code. Directories stay unencrypted.
+     * Readable by this app's extractor, 7-Zip, WinZip and pyzipper.
+     */
+    private static int writeZipEncrypted(List<File> src, File dest, CompressOpts o, CompressProgress cb) throws IOException {
+        List<ZipItem> items = new ArrayList<>();
+        for (File f : src) collectZipItems(f, f.getName(), items);
+        int level = o.level <= 0 ? Deflater.NO_COMPRESSION : Math.min(9, o.level);
+        java.security.SecureRandom rnd = new java.security.SecureRandom();
+        File tmp = new File(dest.getParentFile(), dest.getName() + ".deflate.tmp");
+        long[] offsets = new long[items.size()];
+        long[] sizes = new long[items.size()];
+        long[] uncomps = new long[items.size()];
+        CountingStream cs = new CountingStream(new BufferedOutputStream(new FileOutputStream(dest), 256 * 1024));
+        int count = 0;
+        try {
+            for (int i = 0; i < items.size(); i++) {
+                ZipItem it = items.get(i);
+                byte[] nameB = it.name.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                int dt = dosTime(it.f.lastModified()), dd = dosDate(it.f.lastModified());
+                offsets[i] = cs.count;
+                byte[] extra = zipAesExtra();
+                if (it.f.isDirectory()) {
+                    // plain directory entry: no data, no encryption
+                    le32(cs, 0x04034b50L); le16(cs, 20); le16(cs, 0x0800); le16(cs, 0);
+                    le16(cs, dt); le16(cs, dd); le32(cs, 0); le32(cs, 0); le32(cs, 0);
+                    le16(cs, nameB.length); le16(cs, 0);
+                    cs.write(nameB);
+                    sizes[i] = 0;
+                    count++;
+                } else {
+                    // deflate into a temp file so sizes are known up front (no data descriptor)
+                    java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+                    long uncomp = 0;
+                    try (OutputStream df = new java.util.zip.DeflaterOutputStream(
+                            new FileOutputStream(tmp), new Deflater(level, true), 65536)) {
+                        try (InputStream in = new BufferedInputStream(new FileInputStream(it.f))) {
+                            byte[] buf = new byte[65536]; int n;
+                            while ((n = in.read(buf)) > 0) { crc.update(buf, 0, n); uncomp += n; df.write(buf, 0, n); }
+                        }
+                    }
+                    long comp = tmp.length();
+                    byte[] salt = new byte[16];
+                    rnd.nextBytes(salt);
+                    byte[] dk = pbkdf2Sha1(o.password, salt, 1000, 66);
+                    byte[] aesKey = java.util.Arrays.copyOfRange(dk, 0, 32);
+                    byte[] macKey = java.util.Arrays.copyOfRange(dk, 32, 64);
+                    javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA1");
+                    mac.init(new javax.crypto.spec.SecretKeySpec(macKey, "HmacSHA1"));
+                    long stored = 16 + 2 + comp + 10;   // salt + pw-verification + ciphertext + auth code
+                    sizes[i] = stored;
+                    // local header: method 99, bit 0 set (7-Zip/WinZip mark AES entries this way)
+                    uncomps[i] = uncomp;
+                    le32(cs, 0x04034b50L); le16(cs, 51); le16(cs, 0x0801); le16(cs, 99);
+                    le16(cs, dt); le16(cs, dd); le32(cs, 0);
+                    le32(cs, stored); le32(cs, uncomp);
+                    le16(cs, nameB.length); le16(cs, ZIP_AES_EXTRA_LEN);
+                    cs.write(nameB); cs.write(extra);
+                    cs.write(salt);
+                    cs.write(dk, 64, 2);                // password verification value
+                    ZipAesCtr ctr = new ZipAesCtr(aesKey, mac);
+                    try (InputStream in = new BufferedInputStream(new FileInputStream(tmp))) {
+                        byte[] buf = new byte[256 * 1024]; int n;
+                        while ((n = in.read(buf)) > 0) ctr.process(buf, n, cs);
+                    }
+                    byte[] auth = mac.doFinal();        // 20 bytes, spec uses the first 10
+                    cs.write(auth, 0, 10);
+                    count++;
+                }
+                if (cb != null) cb.onFile(count, 0);
+            }
+            long cdOff = cs.count;
+            for (int i = 0; i < items.size(); i++) {
+                ZipItem it = items.get(i);
+                byte[] nameB = it.name.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                int dt = dosTime(it.f.lastModified()), dd = dosDate(it.f.lastModified());
+                boolean dir = it.f.isDirectory();
+                le32(cs, 0x02014b50L);
+                le16(cs, 51); le16(cs, dir ? 20 : 51); le16(cs, dir ? 0x0800 : 0x0801);
+                le16(cs, dir ? 0 : 99); le16(cs, dt); le16(cs, dd); le32(cs, 0);
+                le32(cs, sizes[i]); le32(cs, uncomps[i]);
+                le16(cs, nameB.length);
+                le16(cs, dir ? 0 : ZIP_AES_EXTRA_LEN);
+                le16(cs, 0); le16(cs, 0); le16(cs, 0);
+                le32(cs, dir ? 0x10L : 0x20L);               // DOS dir / archive attribute
+                le32(cs, offsets[i]);
+                cs.write(nameB);
+                if (!dir) cs.write(zipAesExtra());
+            }
+            long cdSize = cs.count - cdOff;
+            le32(cs, 0x06054b50L); le16(cs, 0); le16(cs, 0);
+            le16(cs, items.size()); le16(cs, items.size());
+            le32(cs, cdSize); le32(cs, cdOff); le16(cs, 0);
+            cs.flush();
+        } catch (Exception e) {
+            if (e instanceof IOException) throw (IOException) e;
+            throw new IOException("Encrypted zip failed: " + e.getMessage());
+        } finally {
+            try { cs.close(); } catch (IOException ignored) { }
+            tmp.delete();
+        }
+        return count;
+    }
+
+    private static final class CountingStream extends OutputStream {
+        final OutputStream out; long count;
+        CountingStream(OutputStream out) { this.out = out; }
+        @Override public void write(int b) throws IOException { out.write(b); count++; }
+        @Override public void write(byte[] b, int off, int len) throws IOException { out.write(b, off, len); count += len; }
+        @Override public void flush() throws IOException { out.flush(); }
+        @Override public void close() throws IOException { out.close(); }
+    }
+
+    private static void le16(OutputStream o, int v) throws IOException {
+        o.write(v & 0xFF); o.write((v >>> 8) & 0xFF);
+    }
+
+    private static void le32(OutputStream o, long v) throws IOException {
+        o.write((int) (v & 0xFF)); o.write((int) ((v >>> 8) & 0xFF));
+        o.write((int) ((v >>> 16) & 0xFF)); o.write((int) ((v >>> 24) & 0xFF));
     }
 
     private static int writeTar(List<File> src, File dest, CompressOpts o, CompressProgress cb) throws Exception {

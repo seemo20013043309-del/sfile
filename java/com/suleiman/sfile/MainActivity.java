@@ -1468,7 +1468,7 @@ public class MainActivity extends Activity {
         fmt.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
                 String f2 = Archives.COMPRESS_FORMATS[pos];
-                encRow.setVisibility("7z".equals(f2) ? View.VISIBLE : View.GONE);
+                encRow.setVisibility("7z".equals(f2) || "zip".equals(f2) ? View.VISIBLE : View.GONE);
                 if (!nameEdited[0]) {
                     updatingName[0] = true;
                     name.setText(defaultArchiveName(src, f2));

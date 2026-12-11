@@ -149,3 +149,21 @@
   extract, wrong-password refusal, 7z isEncrypted true/false).
 - Phone verification (2.2, versionCode 13): install in-place OK, home renders,
   real storage figures, no new crash-buffer entries (all crashes stale pre-2.1).
+
+## 2.3 (versionCode 14) — encrypted zip creation
+
+- Encrypted-zip CREATION added (previously 7z only): WinZip AES-256 (AE-2),
+  PBKDF2-SHA1 1000 iters, AES-CTR (little-endian counter from 1), HMAC-SHA1
+  auth code (first 10 bytes), extra field 0x9901, method 99, flag bit 0 set
+  (matches what 7-Zip writes), real uncompressed sizes in both headers.
+- Compress dialog: encryption row now shows for zip as well as 7z.
+- Reader: zipHasEncryptedEntries also detects 0x9901 extra (AE entries do not
+  set flag bit 0 in some writers); 2-byte password-verification value checked
+  before decrypting, so wrong passwords fail with "Wrong password" instead of
+  corrupt-stream errors; list() uses the internal central-directory reader for
+  encrypted zips (java.util.zip.ZipFile rejects method 99).
+- Verification: 36/36 engine tests (suite in test/TestArchives.java, run with
+  java-17: ecj compile + junit-free runner), 7-Zip 26.01 and pyzipper both read
+  our archives, and the password dialog was verified on-device.
+- Env note: default-jvm symlink had drifted to java-21 (W^X-dead here);
+  repointed to java-17.
