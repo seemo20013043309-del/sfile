@@ -167,3 +167,9 @@
   our archives, and the password dialog was verified on-device.
 - Env note: default-jvm symlink had drifted to java-21 (W^X-dead here);
   repointed to java-17.
+
+## 2.4 (versionCode 15) — About box fix
+
+- Settings About section no longer hardcodes "Version 2.0"; it reads the real
+  versionName/package from PackageManager.
+- Verified on-device (Settings shows "Version 2.4").

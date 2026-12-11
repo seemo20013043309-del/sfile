@@ -104,7 +104,10 @@ public class SettingsActivity extends Activity {
 
         root.addView(section("About", fg));
         TextView about = new TextView(this);
-        about.setText("Sfile\nVersion 2.0\nPackage: com.suleiman.sfile\n\nA fast file manager built on your phone.\nMade by Suleiman.");
+        String ver;
+        try { ver = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
+        catch (Exception e) { ver = "?"; }
+        about.setText("Sfile\nVersion " + ver + "\nPackage: " + getPackageName() + "\n\nA fast file manager built on your phone.\nMade by Suleiman.");
         about.setTextColor(sub);
         about.setTextSize(14);
         about.setPadding(dp(12), dp(12), dp(12), dp(12));

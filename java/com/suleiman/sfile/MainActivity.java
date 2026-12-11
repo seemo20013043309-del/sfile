@@ -45,6 +45,7 @@ import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.TextView;
@@ -1526,10 +1527,9 @@ public class MainActivity extends Activity {
                 ? clipFiles.get(0).getName()
                 : clipFiles.size() + " items";
         String verb = clipCut ? "cut" : "copied";
-        String where = currentDir != null && !inHome ? currentDir.getName() : "…";
-        if (where.isEmpty()) where = "/";
-        clipboardLabel.setText("📋 " + what + " " + verb + " → " + where);
-        if (clipPasteBtn != null) clipPasteBtn.setText("Paste here");
+        String where = (inHome || currentDir == null) ? null : folderLabel(currentDir);
+        clipboardLabel.setText("📋 " + what + " " + verb + (where != null ? " → " + where : ""));
+        if (clipPasteBtn != null) clipPasteBtn.setText(where != null ? "Paste here" : "Paste…");
         if (clipToBtn != null) clipToBtn.setText(clipCut ? "Move to…" : "Copy to…");
     }
 
@@ -1744,42 +1744,51 @@ public class MainActivity extends Activity {
     /** Folder chooser used by "Copy to…" / "Move to…": walk the tree, then transfer. */
     private void showDestinationPickerFor(final List<File> sources, final boolean move) {
         if (sources.isEmpty()) { toast("Nothing to transfer"); return; }
-        final File[] here = {currentDir != null ? currentDir : Environment.getExternalStorageDirectory()};
+        File start = currentDir != null && currentDir.isDirectory()
+                ? currentDir : Environment.getExternalStorageDirectory();
+        /*
+         * One array shared with the list: every folder tapped writes itself into here[0], so
+         * "Use this folder" transfers to the folder the user is looking at. (It used to build a
+         * fresh array on each tap, which the caller never saw — files then landed back in the
+         * folder the dialog opened in.)
+         */
+        final File[] here = {start};
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(8), dp(4), dp(8), 0);
+        box.setPadding(dp(14), dp(10), dp(14), 0);
         TextView pathLabel = new TextView(this);
-        pathLabel.setTextSize(11);
+        pathLabel.setTextSize(12);
         pathLabel.setTextColor(C_SUB);
         pathLabel.setSingleLine(true);
         pathLabel.setEllipsize(TextUtils.TruncateAt.START);
         ListView dirs = new ListView(this);
         box.addView(pathLabel);
         box.addView(dirs, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(280)));
-        fillDirList(dirs, pathLabel, here, sources);
+        fillDirList(dirs, pathLabel, here);
         new AlertDialog.Builder(this)
                 .setTitle((move ? "Move " : "Copy ") + (sources.size() == 1 ? sources.get(0).getName() : sources.size() + " items") + " to…")
                 .setView(box)
                 .setPositiveButton("Use this folder", (d, w) -> {
+                    final File dest = here[0];
                     int skipped = 0;
                     List<File> work = new ArrayList<>();
                     for (File src : sources) {
                         if (!src.exists()) { skipped++; continue; }
-                        if (move && here[0].equals(src.getParentFile())) { skipped++; continue; }
-                        if (src.isDirectory() && isInsideOrSame(here[0], src)) { skipped++; continue; }
+                        if (move && dest.equals(src.getParentFile())) { skipped++; continue; }
+                        if (src.isDirectory() && isInsideOrSame(dest, src)) { skipped++; continue; }
                         work.add(src);
                     }
                     if (skipped > 0) toast(skipped + " skipped (already there or inside itself)");
-                    if (!work.isEmpty()) runTransfer(here[0], work, move, POLICY_ASK);
+                    if (!work.isEmpty()) runTransfer(dest, work, move, POLICY_ASK);
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
     }
 
-    private void fillDirList(final ListView dirs, final TextView pathLabel, final File[] here, final List<File> sources) {
+    private void fillDirList(final ListView dirs, final TextView pathLabel, final File[] here) {
         pathLabel.setText(here[0].getAbsolutePath());
         final List<File> rows = new ArrayList<>();
-        List<String> labels = new ArrayList<>();
+        final List<String> labels = new ArrayList<>();
         File parent = here[0].getParentFile();
         rows.add(parent != null ? parent : here[0]);
         labels.add("⬆  .. one level up");
@@ -1791,9 +1800,11 @@ public class MainActivity extends Activity {
             rows.addAll(sub);
             for (File d : sub) labels.add("📁  " + d.getName());
         }
-        ArrayAdapter<String> ad = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, labels);
-        dirs.setAdapter(ad);
-        dirs.setOnItemClickListener((p, v, pos, id) -> fillDirList(dirs, pathLabel, new File[]{rows.get(pos)}, sources));
+        dirs.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, labels));
+        dirs.setOnItemClickListener((p, v, pos, id) -> {
+            here[0] = rows.get(pos);
+            fillDirList(dirs, pathLabel, here);
+        });
     }
 
     private boolean isInsideOrSame(File dir, File src) {
@@ -1806,9 +1817,95 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Live state of one copy/move run: written by the worker thread, read by the dialog. */
+    private static final class Txn {
+        final boolean move;
+        long totalBytes, doneBytes;
+        int totalFiles, doneFiles;
+        int ok, failed, skipped;
+        int index, count;
+        volatile boolean cancelled;
+        String error;
+        Txn(boolean move) { this.move = move; }
+    }
+
     /**
-     * The one place files actually move: handles conflicts, per-item progress, cross-storage
-     * moves (rename, else copy+delete) and then trims the clipboard of what was moved.
+     * Progress dialog for a transfer: a real percentage from bytes moved, the item being worked
+     * on, and a Cancel that actually stops the worker (then removes the half-copied item).
+     */
+    private final class TransferUi {
+        final AlertDialog dialog;
+        final TextView head, detail;
+        final ProgressBar bar;
+        final Button cancel;
+        long lastPost;
+        boolean closed;
+
+        TransferUi(String title, final Txn t) {
+            LinearLayout box = new LinearLayout(MainActivity.this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(dp(22), dp(18), dp(22), 0);
+            head = new TextView(MainActivity.this);
+            head.setText(title);
+            head.setTextSize(15);
+            head.setTextColor(C_FG);
+            head.setTypeface(Typeface.DEFAULT_BOLD);
+            detail = new TextView(MainActivity.this);
+            detail.setTextSize(12);
+            detail.setTextColor(C_SUB);
+            detail.setPadding(0, dp(6), 0, dp(14));
+            detail.setSingleLine(true);
+            detail.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+            bar = new ProgressBar(MainActivity.this, null, android.R.attr.progressBarStyleHorizontal);
+            bar.setMax(1000);
+            bar.setIndeterminate(true);
+            box.addView(head);
+            box.addView(detail);
+            box.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(8)));
+            dialog = new AlertDialog.Builder(MainActivity.this)
+                    .setView(box)
+                    .setNegativeButton("Cancel", null)
+                    .setCancelable(false)
+                    .create();
+            dialog.show();
+            cancel = dialog.getButton(DialogInterface.BUTTON_NEGATIVE);
+            cancel.setOnClickListener(v -> {
+                t.cancelled = true;
+                cancel.setEnabled(false);
+                detail.setText("Stopping…");
+            });
+        }
+
+        /** Called from the worker thread; throttled so the UI thread is not flooded. */
+        void post(final Txn t, final String label) {
+            long now = System.currentTimeMillis();
+            if (now - lastPost < 120) return;
+            lastPost = now;
+            final String line = label;
+            runOnUiThread(() -> {
+                if (closed) return;
+                if (t.totalBytes > 0) {
+                    int pct = (int) Math.min(1000, t.doneBytes * 1000 / t.totalBytes);
+                    bar.setIndeterminate(false);
+                    bar.setProgress(pct);
+                    head.setText((t.move ? "Moving " : "Copying ") + t.index + " of " + t.count
+                            + "  •  " + (pct / 10) + "%");
+                } else {
+                    head.setText(t.move ? "Moving " : "Copying ");
+                }
+                detail.setText(line + "  •  " + humanSize(t.doneBytes) + " / " + humanSize(t.totalBytes));
+            });
+        }
+
+        void close() {
+            closed = true;
+            try { if (dialog.isShowing()) dialog.dismiss(); } catch (Exception ignored) { }
+        }
+    }
+
+    /**
+     * The one place files actually move: handles conflicts, real byte progress, cancellation,
+     * cross-storage moves (rename, else copy+delete) and then trims the clipboard of what moved.
      */
     private void runTransfer(final File destDir, final List<File> sources, final boolean move, int policy) {
         if (destDir == null || sources.isEmpty()) return;
@@ -1828,49 +1925,206 @@ public class MainActivity extends Activity {
             }
             policy = POLICY_KEEP_BOTH;
         }
+        if (!destDir.isDirectory() && !destDir.mkdirs()) { toast("Cannot write to " + destDir.getName()); return; }
         final int pol = policy;
-        final ProgressDialog pd = busy((move ? "Moving" : "Copying") + "…");
+        final Txn t = new Txn(move);
+        final List<File> work = new ArrayList<>();
+        for (File s : sources) {
+            if (s != null && s.exists()) work.add(s); else t.skipped++;
+        }
+        if (work.isEmpty()) { toast(move ? "Nothing to move" : "Nothing to copy"); return; }
+        t.count = work.size();
+        final TransferUi ui = new TransferUi(
+                (move ? "Moving " : "Copying ") + (work.size() == 1 ? work.get(0).getName() : work.size() + " items"), t);
         new Thread(() -> {
-            int done = 0, failed = 0, skipped = 0;
-            for (File src : sources) {
-                final String label = src.getName();
-                runOnUiThread(() -> { try { pd.setMessage((move ? "Moving " : "Copying ") + label + "…"); } catch (Exception ignored) { } });
-                if (!src.exists()) { skipped++; continue; }
-                File target = new File(destDir, src.getName());
-                if (target.exists()) {
-                    if (pol == POLICY_SKIP) { skipped++; continue; }
-                    if (pol == POLICY_REPLACE) {
-                        if (!deleteRecursive(target)) { failed++; continue; }
-                    } else {
-                        target = uniqueTarget(destDir, src.getName());
+            // 1. size everything first, so the bar is a real percentage from the start
+            for (File s : work) {
+                if (t.cancelled) break;
+                measure(s, t, 0);
+            }
+            // 2. refuse to fill the disk silently
+            boolean go = true;
+            if (!t.cancelled && t.totalBytes > 0) {
+                long free = freeBytes(destDir);
+                if (free > 0 && t.totalBytes > free - (32L << 20)) go = askLowSpace(t.totalBytes, free);
+            }
+            // 3. the work
+            if (go) {
+                for (File src : work) {
+                    if (t.cancelled) break;
+                    t.index++;
+                    ui.post(t, src.getName());
+                    try {
+                        transferOne(src, destDir, pol, t, ui);
+                    } catch (Exception e) {
+                        t.failed++;
+                        if (t.error == null) t.error = src.getName() + ": " + reason(e);
                     }
                 }
-                boolean ok;
-                if (move) ok = src.renameTo(target) || (copyRecursive(src, target) && deleteRecursive(src));
-                else ok = copyRecursive(src, target);
-                if (ok) done++; else failed++;
             }
-            final int fDone = done, fFailed = failed, fSkipped = skipped;
-            runOnUiThread(() -> {
-                dismiss(pd);
-                if (move) {
-                    List<File> left = new ArrayList<>();
-                    for (File f : clipFiles) if (f.exists()) left.add(f);
-                    boolean emptied = left.isEmpty();
-                    clipFiles.clear();
-                    clipFiles.addAll(left);
-                    if (emptied) { clipCut = false; store.clearClipboard(); }
-                    else persistClipboard();
-                    updateClipboardBar();
-                }
-                StringBuilder msg = new StringBuilder(move ? "Moved " : "Copied ").append(fDone);
-                if (fSkipped > 0) msg.append(", ").append(fSkipped).append(" skipped");
-                if (fFailed > 0) msg.append(", ").append(fFailed).append(" failed");
-                toast(msg.toString());
-                setSelectionMode(false);
-                refresh();
-            });
+            runOnUiThread(() -> finishTransfer(t, ui, move));
         }).start();
+    }
+
+    /** Copy or move one entry into destDir, honouring the conflict policy. */
+    private void transferOne(File src, File destDir, int pol, Txn t, TransferUi ui) {
+        File target = new File(destDir, src.getName());
+        boolean same = sameFile(target, src);
+        if (target.exists()) {
+            if (pol == POLICY_SKIP) { t.skipped++; return; }
+            if (pol == POLICY_REPLACE && !same) {
+                // never delete when the "existing" file is the source itself: that is data loss
+                if (!deleteRecursive(target)) {
+                    t.failed++;
+                    if (t.error == null) t.error = "Could not replace " + target.getName();
+                    return;
+                }
+            } else {
+                target = uniqueTarget(destDir, src.getName());
+                same = false;
+            }
+        }
+        if (t.cancelled) return;
+        if (t.move && !same && src.renameTo(target)) {
+            t.doneBytes += src.isFile() ? src.length() : 0;
+            t.doneFiles++;
+            t.ok++;
+            return;
+        }
+        boolean copied = copyTree(src, target, t, ui, 0);
+        if (t.cancelled) {
+            deleteRecursive(target);   // never leave a half file behind
+            return;
+        }
+        if (!copied) {
+            deleteRecursive(target);
+            t.failed++;
+            return;
+        }
+        if (t.move && !deleteRecursive(src)) {
+            t.failed++;
+            if (t.error == null) t.error = "Copied, but could not delete the original " + src.getName();
+            return;
+        }
+        t.ok++;
+    }
+
+    /** Byte-accurate recursive copy: timestamps are kept and every chunk checks for cancel. */
+    private boolean copyTree(File src, File dst, Txn t, TransferUi ui, int depth) {
+        if (t.cancelled || depth > 64) return false;
+        if (src.isDirectory()) {
+            if (!dst.exists() && !dst.mkdirs()) {
+                if (t.error == null) t.error = "Cannot create " + dst.getName() + " (permission?)";
+                return false;
+            }
+            File[] kids = src.listFiles();
+            if (kids != null) {
+                for (File k : kids) {
+                    if (t.cancelled) return false;
+                    if (!copyTree(k, new File(dst, k.getName()), t, ui, depth + 1)) return false;
+                }
+            }
+            dst.setLastModified(src.lastModified());
+            return true;
+        }
+        File parent = dst.getParentFile();
+        if (parent != null && !parent.exists() && !parent.mkdirs()) {
+            if (t.error == null) t.error = "Cannot create " + parent.getName() + " (permission?)";
+            return false;
+        }
+        try (InputStream in = new FileInputStream(src); OutputStream out = new FileOutputStream(dst)) {
+            byte[] buf = new byte[256 * 1024];
+            int n;
+            long itemDone = 0;
+            while ((n = in.read(buf)) > 0) {
+                if (t.cancelled) return false;
+                out.write(buf, 0, n);
+                t.doneBytes += n;
+                itemDone += n;
+                ui.post(t, src.getName() + "  •  " + humanSize(itemDone) + " of " + humanSize(src.length()));
+            }
+            out.flush();
+        } catch (Exception e) {
+            if (t.error == null) t.error = src.getName() + ": " + reason(e);
+            return false;
+        }
+        dst.setLastModified(src.lastModified());
+        t.doneFiles++;
+        return true;
+    }
+
+    private void measure(File f, Txn t, int depth) {
+        if (t.cancelled || depth > 64) return;
+        if (f.isFile()) { t.totalBytes += f.length(); t.totalFiles++; return; }
+        File[] kids = f.listFiles();
+        if (kids == null) return;
+        for (File k : kids) {
+            if (t.cancelled) return;
+            measure(k, t, depth + 1);
+        }
+    }
+
+    private boolean sameFile(File a, File b) {
+        try { return a.getCanonicalPath().equals(b.getCanonicalPath()); }
+        catch (Exception e) { return a.getAbsolutePath().equals(b.getAbsolutePath()); }
+    }
+
+    private String reason(Exception e) {
+        String m = e.getMessage();
+        if (m == null || m.trim().isEmpty()) m = e.getClass().getSimpleName();
+        if (m.contains("EACCES") || m.contains("Permission denied")) return "permission denied";
+        if (m.contains("ENOSPC")) return "not enough space";
+        return m.length() > 120 ? m.substring(0, 120) : m;
+    }
+
+    /** Blocks the worker until the user decides, so nothing is copied over a full disk. */
+    private boolean askLowSpace(long need, long free) {
+        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        final boolean[] go = {false};
+        runOnUiThread(() -> new AlertDialog.Builder(this)
+                .setTitle("Not enough free space")
+                .setMessage("This needs " + humanSize(need) + " but only " + humanSize(free)
+                        + " is free.\n\nCopy anyway? Some files will fail.")
+                .setPositiveButton("Copy anyway", (d, w) -> { go[0] = true; latch.countDown(); })
+                .setNegativeButton("Cancel", (d, w) -> latch.countDown())
+                .setOnCancelListener(d -> latch.countDown())
+                .show());
+        try { latch.await(180, java.util.concurrent.TimeUnit.SECONDS); }
+        catch (InterruptedException ignored) { }
+        return go[0];
+    }
+
+    private void finishTransfer(Txn t, TransferUi ui, boolean move) {
+        ui.close();
+        if (move) {
+            List<File> left = new ArrayList<>();
+            for (File f : clipFiles) if (f.exists()) left.add(f);
+            boolean emptied = left.isEmpty();
+            clipFiles.clear();
+            clipFiles.addAll(left);
+            if (emptied) { clipCut = false; store.clearClipboard(); }
+            else persistClipboard();
+            updateClipboardBar();
+        }
+        setSelectionMode(false);
+        refresh();
+        StringBuilder summary = new StringBuilder();
+        if (t.cancelled) summary.append("Cancelled — ");
+        summary.append(move ? "moved " : "copied ").append(t.ok);
+        if (t.skipped > 0) summary.append(", ").append(t.skipped).append(" skipped");
+        if (t.failed > 0) summary.append(", ").append(t.failed).append(" failed");
+        if (t.failed > 0 || t.cancelled) {
+            StringBuilder body = new StringBuilder(summary.toString());
+            if (t.error != null) body.append("\n\n").append(t.error);
+            if (t.cancelled) body.append("\n\nThe item being copied was removed.");
+            new AlertDialog.Builder(this)
+                    .setTitle(move ? "Move finished" : "Copy finished")
+                    .setMessage(body.toString())
+                    .setPositiveButton("OK", null)
+                    .show();
+        } else {
+            toast(summary.toString());
+        }
     }
 
     private File uniqueTarget(File dir, String name) {
@@ -1880,18 +2134,21 @@ public class MainActivity extends Activity {
         return new File(dir, base+"-"+System.currentTimeMillis()+ext);
     }
 
+    /** Simple copy used by trash/restore paths, where no progress UI is wanted. */
     private boolean copyRecursive(File src, File dst) {
         try {
             if (src.isDirectory()) {
                 if (!dst.exists() && !dst.mkdirs()) return false;
                 File[] kids = src.listFiles();
                 if (kids!=null) for (File k:kids) if(!copyRecursive(k, new File(dst,k.getName()))) return false;
+                dst.setLastModified(src.lastModified());
                 return true;
             }
             File parent = dst.getParentFile(); if (parent!=null && !parent.exists() && !parent.mkdirs()) return false;
             try (InputStream in=new FileInputStream(src); OutputStream out=new FileOutputStream(dst)) {
                 byte[] buf=new byte[65536]; int n; while((n=in.read(buf))>0) out.write(buf,0,n);
             }
+            dst.setLastModified(src.lastModified());
             return true;
         } catch (Exception e) { return false; }
     }
@@ -2023,6 +2280,15 @@ public class MainActivity extends Activity {
     private ProgressDialog busy(String msg){ ProgressDialog p=new ProgressDialog(this); p.setMessage(msg); p.setCancelable(false); p.show(); return p; }
     private void dismiss(ProgressDialog p){ try{ if(p!=null&&p.isShowing()) p.dismiss(); }catch(Exception ignored){} }
     private void toast(String s){ Toast.makeText(this,s,Toast.LENGTH_SHORT).show(); }
+
+    /** A short name for a folder: "/storage/emulated/0" would otherwise just read as "0". */
+    private String folderLabel(File d) {
+        if (d == null) return "";
+        String p = d.getAbsolutePath();
+        if (p.equals(Environment.getExternalStorageDirectory().getAbsolutePath())) return "Internal storage";
+        String n = d.getName();
+        return n == null || n.isEmpty() ? p : n;
+    }
     private void copyToClipboard(String s){ android.content.ClipboardManager cm=(android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE); if(cm!=null){ cm.setPrimaryClip(ClipData.newPlainText("text", s)); toast("Copied"); } }
 
     // ---------------------------------------------------------- permissions
