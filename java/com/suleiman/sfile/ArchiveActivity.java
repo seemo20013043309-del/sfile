@@ -12,6 +12,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.BaseAdapter;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
@@ -171,11 +172,44 @@ public class ArchiveActivity extends Activity {
     }
 
     private void runExtract(final File out, final java.util.Set<String> only, String msg) {
+        // test the archive first: an encrypted one prompts before anything is written
+        final String message = msg;
+        new Thread(() -> {
+            boolean enc = false;
+            try { enc = Archives.isEncrypted(archive); } catch (Throwable ignored) { }
+            final boolean encrypted = enc;
+            runOnUiThread(() -> {
+                if (encrypted) askPassword(out, only, message, false);
+                else doExtract(out, only, message, null);
+            });
+        }).start();
+    }
+
+    private void askPassword(final File out, final java.util.Set<String> only, final String msg, final boolean retry) {
+        final EditText input = new EditText(this);
+        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        input.setHint("Archive password");
+        new AlertDialog.Builder(this).setTitle(retry ? "Wrong password" : "Password required")
+                .setView(input)
+                .setCancelable(false)
+                .setPositiveButton("Extract", (d, w) -> doExtract(out, only, msg, input.getText().toString()))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void doExtract(final File out, final java.util.Set<String> only, final String msg, final String password) {
         final ProgressDialog pd = busy(msg);
         new Thread(() -> {
-            final Archives.Result r = Archives.extract(archive, out, only);
+            final Archives.Result r = Archives.extract(archive, out, only, password);
             runOnUiThread(() -> {
                 dismiss(pd);
+                // wrong password (or still locked): ask again instead of reporting a failure
+                boolean needPw = false;
+                for (String e : r.errors) {
+                    String el = e.toLowerCase(Locale.US);
+                    if (el.contains("passwordrequired") || el.contains("password") || el.contains("encrypted")) needPw = true;
+                }
+                if (needPw && r.files == 0) { askPassword(out, only, msg, true); return; }
                 StringBuilder sb = new StringBuilder(r.summary());
                 if (!r.errors.isEmpty()) {
                     sb.append("\n\nProblems:");

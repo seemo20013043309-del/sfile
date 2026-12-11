@@ -3,6 +3,12 @@ package com.suleiman.sfile;
 import com.github.junrar.Archive;
 import com.github.junrar.rarfile.FileHeader;
 
+import org.apache.commons.compress.archivers.ar.ArArchiveEntry;
+import org.apache.commons.compress.archivers.ar.ArArchiveInputStream;
+import org.apache.commons.compress.archivers.arj.ArjArchiveEntry;
+import org.apache.commons.compress.archivers.arj.ArjArchiveInputStream;
+import org.apache.commons.compress.archivers.cpio.CpioArchiveEntry;
+import org.apache.commons.compress.archivers.cpio.CpioArchiveInputStream;
 import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry;
 import org.apache.commons.compress.archivers.sevenz.SevenZFile;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
@@ -10,10 +16,15 @@ import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream;
 import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream;
+import org.apache.commons.compress.compressors.lz4.FramedLZ4CompressorInputStream;
+import org.apache.commons.compress.compressors.lzma.LZMACompressorInputStream;
+import org.apache.commons.compress.compressors.snappy.FramedSnappyCompressorInputStream;
+import org.apache.commons.compress.compressors.z.ZCompressorInputStream;
 import org.tukaani.xz.XZInputStream;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -35,12 +46,17 @@ import org.apache.commons.compress.archivers.sevenz.SevenZMethodConfiguration;
 import org.apache.commons.compress.archivers.sevenz.SevenZOutputFile;
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorOutputStream;
 import org.apache.commons.compress.compressors.gzip.GzipCompressorOutputStream;
+import org.apache.commons.compress.compressors.lz4.FramedLZ4CompressorOutputStream;
+import org.apache.commons.compress.compressors.lzma.LZMACompressorOutputStream;
 import org.tukaani.xz.LZMA2Options;
 import org.tukaani.xz.XZOutputStream;
 
 /**
- * Archive reading for zip, rar, 7z, tar, tar.gz, gz, bz2 and xz, plus zip creation.
- * Pure Java: java.util.zip for zip, junrar for rar, commons-compress (+xz) for 7z/tar/bz2.
+ * Archive reading for zip (and jar/apk/cbz/epub/...), rar incl. rar5, 7z, tar,
+ * cpio, ar (deb), arj, and the single-file compressors gz, bz2, xz, lzma, lz4,
+ * snappy and z — plus creation of 7z, zip, tar and the compressed tar/single
+ * file forms. Pure Java: java.util.zip for zip, junrar for rar,
+ * commons-compress (+xz) for everything else.
  * Every extracted path is checked so an archive can never write outside the target folder.
  */
 public final class Archives {
@@ -75,17 +91,13 @@ public final class Archives {
 
     /** True for formats this class can list and extract. */
     public static boolean isArchive(File f) {
-        String n = f.getName().toLowerCase(Locale.US);
-        if (n.endsWith(".tar.gz") || n.endsWith(".tar.bz2") || n.endsWith(".tar.xz")) return true;
-        String e = ext(f);
-        return e.equals("zip") || e.equals("rar") || e.equals("7z") || e.equals("tar")
-                || e.equals("tgz") || e.equals("gz") || e.equals("bz2") || e.equals("xz");
+        return !kind(f).equals("");
     }
 
-    /** "zip", "rar", "7z", "tar", "gz", "bz2", "xz" or "" for something else. */
+    /** "zip", "rar", "7z", "tar", "ar", "cpio", "arj", "gz", "bz2", "xz", "lzma", "lz4", "snappy", "z" — or "" for something else. */
     public static String kind(File f) {
         String n = f.getName().toLowerCase(Locale.US);
-        if (n.endsWith(".tar.gz") || n.endsWith(".tgz")) return "gz";
+        if (n.endsWith(".tar.gz") || n.endsWith(".tgz") || n.endsWith(".tar.lz4") || n.endsWith(".tar.lzma")) return kindCompressed(n);
         if (n.endsWith(".tar.bz2")) return "bz2";
         if (n.endsWith(".tar.xz")) return "xz";
         String e = ext(f);
@@ -96,14 +108,32 @@ public final class Archives {
             e = dot > 0 ? base.substring(dot + 1) : "";
         }
         if (e.equals("zip") || e.equals("rar") || e.equals("7z") || e.equals("tar")) return e;
-        if (e.equals("gz") || e.equals("bz2") || e.equals("xz")) return e;
-        return sniffKind(f);
+        if (e.equals("jar") || e.equals("war") || e.equals("ear") || e.equals("apk")
+                || e.equals("ipa") || e.equals("cbz") || e.equals("epub")
+                || e.equals("xapk") || e.equals("apks") || e.equals("apkm")) return "zip";
+        if (e.equals("cbr")) return "rar";
+        if (e.equals("ar") || e.equals("deb") || e.equals("udeb") || e.equals("a")) return "ar";
+        if (e.equals("cpio")) return "cpio";
+        if (e.equals("arj")) return "arj";
+        return kindCompressed(n) + (kindCompressed(n).isEmpty() ? sniffKind(f) : "");
+    }
+
+    /** Kind for a name that ends in a compressor suffix; "" when none matches. */
+    private static String kindCompressed(String lowerName) {
+        if (lowerName.endsWith(".gz") || lowerName.endsWith(".tgz")) return "gz";
+        if (lowerName.endsWith(".bz2")) return "bz2";
+        if (lowerName.endsWith(".xz")) return "xz";
+        if (lowerName.endsWith(".lzma")) return "lzma";
+        if (lowerName.endsWith(".lz4")) return "lz4";
+        if (lowerName.endsWith(".sz")) return "snappy";
+        if (lowerName.endsWith(".z")) return "z";
+        return "";
     }
 
     /** Identify by magic bytes when the name gives nothing (plain .001 volumes, temp files). */
     private static String sniffKind(File f) {
         try (InputStream in = new FileInputStream(f)) {
-            byte[] b = new byte[6];
+            byte[] b = new byte[16];
             int n = 0, r;
             while (n < b.length && (r = in.read(b, n, b.length - n)) > 0) n += r;
             if (n >= 6 && b[0] == '7' && b[1] == 'z' && (b[2] & 0xFF) == 0xBC
@@ -115,6 +145,17 @@ public final class Archives {
             if (n >= 6 && b[0] == (byte) 0xFD && b[1] == '7' && b[2] == 'z'
                     && b[3] == 'X' && b[4] == 'Z' && b[5] == 0x00) return "xz";
             if (n >= 262 && b[257] == 'u' && b[258] == 's' && b[259] == 't') return "tar";
+            if (n >= 7 && b[0] == '!' && b[1] == '<' && b[2] == 'a' && b[3] == 'r'
+                    && b[4] == 'c' && b[5] == 'h' && b[6] == '>') return "ar";
+            if (n >= 6 && b[0] == '0' && b[1] == '7' && b[2] == '0' && b[3] == '7'
+                    && (b[4] == '0' || b[4] == '1' || b[4] == '2')) return "cpio";
+            if (n >= 2 && b[0] == 0x60 && b[1] == (byte) 0xEA) return "arj";
+            if (n >= 3 && b[0] == 0x5D && b[1] == 0x00 && b[2] == 0x00) return "lzma";
+            if (n >= 4 && b[0] == 0x04 && b[1] == 0x22 && b[2] == 0x4D && b[3] == 0x18) return "lz4";
+            if (n >= 10 && b[0] == (byte) 0xFF && b[1] == 0x06 && b[2] == 0x00 && b[3] == 0x00
+                    && b[4] == 's' && b[5] == 'N' && b[6] == 'a' && b[7] == 'P'
+                    && b[8] == 'p' && b[9] == 'Y') return "snappy";
+            if (n >= 2 && b[0] == 0x1F && b[1] == (byte) 0x9D) return "z";
         } catch (Exception ignored) { }
         return "";
     }
@@ -157,13 +198,28 @@ public final class Archives {
                         out.add(new Entry(e.getName(), e.getSize(), e.isDirectory()));
                     }
                 }
+            } else if (k.equals("ar")) {
+                try (ArArchiveInputStream a = new ArArchiveInputStream(new BufferedInputStream(new FileInputStream(f)))) {
+                    ArArchiveEntry e;
+                    while ((e = a.getNextArEntry()) != null) out.add(new Entry(e.getName(), e.getLength(), e.isDirectory()));
+                }
+            } else if (k.equals("cpio")) {
+                try (CpioArchiveInputStream c = new CpioArchiveInputStream(new BufferedInputStream(new FileInputStream(f)))) {
+                    CpioArchiveEntry e;
+                    while ((e = c.getNextCPIOEntry()) != null) out.add(new Entry(e.getName(), e.getSize(), e.isDirectory()));
+                }
+            } else if (k.equals("arj")) {
+                try (ArjArchiveInputStream a = new ArjArchiveInputStream(new BufferedInputStream(new FileInputStream(f)))) {
+                    ArjArchiveEntry e;
+                    while ((e = a.getNextEntry()) != null) out.add(new Entry(e.getName(), e.getSize(), e.isDirectory()));
+                }
             } else if (k.equals("tar")) {
             try (TarArchiveInputStream t = new TarArchiveInputStream(new BufferedInputStream(new FileInputStream(f)))) {
                 TarArchiveEntry e;
                 while ((e = t.getNextTarEntry()) != null) out.add(new Entry(e.getName(), e.getSize(), e.isDirectory()));
             }
-        } else if (k.equals("gz") || k.equals("bz2") || k.equals("xz")) {
-            // single stream or tar inside: try tar, else one entry named after the file
+        } else if (k.equals("gz") || k.equals("bz2") || k.equals("xz") || k.equals("lzma")
+                || k.equals("lz4") || k.equals("snappy") || k.equals("z")) {
             String base = stripCompressSuffix(f.getName());
             try (InputStream in = openCompressed(f)) {
                 TarArchiveInputStream t = new TarArchiveInputStream(in);
@@ -215,11 +271,15 @@ public final class Archives {
                 return r;
             }
             String k = kind(archive);
-            if (k.equals("zip")) extractZip(archive, outDir, only, r);
+            if (k.equals("zip")) extractZip(archive, outDir, only, r, password);
             else if (k.equals("rar")) extractRar(archive, outDir, only, r, password);
             else if (k.equals("7z")) extract7z(archive, outDir, only, r, password);
             else if (k.equals("tar")) extractTar(new TarArchiveInputStream(new BufferedInputStream(new FileInputStream(archive))), outDir, only, r);
-            else if (k.equals("gz") || k.equals("bz2") || k.equals("xz")) extractCompressed(archive, outDir, only, r);
+            else if (k.equals("ar")) extractAr(archive, outDir, only, r);
+            else if (k.equals("cpio")) extractCpio(new BufferedInputStream(new FileInputStream(archive)), outDir, only, r);
+            else if (k.equals("arj")) extractArj(archive, outDir, only, r);
+            else if (k.equals("gz") || k.equals("bz2") || k.equals("xz") || k.equals("lzma")
+                    || k.equals("lz4") || k.equals("snappy") || k.equals("z")) extractCompressed(archive, outDir, only, r);
         } catch (Throwable t) {
             r.failed++;
             r.errors.add(t.getClass().getSimpleName() + ": " + t.getMessage());
@@ -229,7 +289,12 @@ public final class Archives {
         return r;
     }
 
-    private static void extractZip(File f, File outDir, java.util.Set<String> only, Result r) throws Exception {
+    private static void extractZip(File f, File outDir, java.util.Set<String> only, Result r, String password) throws Exception {
+        if (zipHasEncryptedEntries(f)) {
+            if (password == null || password.length() == 0) throw new PasswordRequiredException(f.getName());
+            extractZipEncrypted(f, outDir, only, r, password);
+            return;
+        }
         try (ZipFile z = new ZipFile(f)) {
             Enumeration<? extends ZipEntry> en = z.entries();
             while (en.hasMoreElements()) {
@@ -245,6 +310,272 @@ public final class Archives {
                 } catch (Exception ex) { throw new IOException(e.getName() + ": " + ex.getMessage()); }
             }
         }
+    }
+
+    public static class PasswordRequiredException extends IOException {
+        public PasswordRequiredException(String name) { super(name + " is encrypted: password required"); }
+    }
+
+    /** True when any central-directory entry carries the encryption bit. */
+    public static boolean zipHasEncryptedEntries(File f) throws IOException {
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r")) {
+            long eocd = findEOCD(raf);
+            if (eocd < 0) return false;
+            int count = u16(raf, eocd + 10);
+            long cd = u32(raf, eocd + 16);
+            for (int i = 0; i < count; i++) {
+                if (u32(raf, cd) != 0x02014b50L) return false;
+                if ((u16(raf, cd + 8) & 1) != 0) return true;
+                int nameLen = u16(raf, cd + 28), extraLen = u16(raf, cd + 30), commentLen = u16(raf, cd + 32);
+                cd += 46 + nameLen + extraLen + commentLen;
+            }
+        }
+        return false;
+    }
+
+    /** True when the archive asks for a password (7z AES, encrypted zip, RAR). */
+    public static boolean isEncrypted(File f) throws IOException {
+        String k = kind(f);
+        if (k.equals("7z")) {
+            try (SevenZFile z = new SevenZFile(f)) {
+                // getNextEntry() populates content methods; getEntries() leaves them null
+                SevenZArchiveEntry e;
+                while ((e = z.getNextEntry()) != null) {
+                    if (!e.hasStream() || e.getContentMethods() == null) continue;
+                    for (SevenZMethodConfiguration mc : e.getContentMethods()) {
+                        if (mc.getMethod() == SevenZMethod.AES256SHA256) return true;
+                    }
+                }
+                return false;
+            } catch (IOException ie) {
+                if (ie.getClass().getName().contains("PasswordRequired")) return true;
+                throw ie;
+            }
+        }
+        if (k.equals("zip")) return zipHasEncryptedEntries(f);
+        if (k.equals("rar")) {
+            try (Archive a = new Archive(f)) {
+                return a.isPasswordProtected();
+            } catch (Exception e) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    // ---- encrypted zip: ZipCrypto (7-Zip/Windows legacy) and WinZip AES-128/192/256 ----
+
+    private static final class ZipCdEntry {
+        String name; int flags, method; long crc, compSize, uncompSize, localOffset; byte[] extra;
+    }
+
+    private static List<ZipCdEntry> readCentralDir(java.io.RandomAccessFile raf) throws IOException {
+        long eocd = findEOCD(raf);
+        if (eocd < 0) throw new IOException("Not a zip archive");
+        int count = u16(raf, eocd + 10);
+        long cd = u32(raf, eocd + 16);
+        List<ZipCdEntry> out = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            if (u32(raf, cd) != 0x02014b50L) throw new IOException("Bad central directory");
+            ZipCdEntry e = new ZipCdEntry();
+            e.flags = u16(raf, cd + 8);
+            e.method = u16(raf, cd + 10);
+            e.crc = u32(raf, cd + 16);
+            e.compSize = u32(raf, cd + 20);
+            e.uncompSize = u32(raf, cd + 24);
+            int nameLen = u16(raf, cd + 28), extraLen = u16(raf, cd + 30), commentLen = u16(raf, cd + 32);
+            e.localOffset = u32(raf, cd + 42);
+            byte[] nb = new byte[nameLen];
+            raf.seek(cd + 46);
+            raf.readFully(nb);
+            e.name = new String(nb, java.nio.charset.StandardCharsets.UTF_8);
+            e.extra = new byte[extraLen];
+            raf.readFully(e.extra);
+            cd += 46 + nameLen + extraLen + commentLen;
+            out.add(e);
+        }
+        return out;
+    }
+
+    private static long findEOCD(java.io.RandomAccessFile raf) throws IOException {
+        long size = raf.length();
+        long start = Math.max(0, size - 66_000);
+        byte[] buf = new byte[(int) (size - start)];
+        raf.seek(start);
+        raf.readFully(buf);
+        for (int i = buf.length - 22; i >= 0; i--) {
+            if ((buf[i] & 0xFF) == 0x50 && (buf[i + 1] & 0xFF) == 0x4B && (buf[i + 2] & 0xFF) == 0x05
+                    && (buf[i + 3] & 0xFF) == 0x06) return start + i;
+        }
+        return -1;
+    }
+
+    private static int u16(java.io.RandomAccessFile raf, long off) throws IOException {
+        raf.seek(off);
+        return raf.read() | (raf.read() << 8);
+    }
+
+    private static long u32(java.io.RandomAccessFile raf, long off) throws IOException {
+        raf.seek(off);
+        return (raf.read() & 0xFFL) | ((raf.read() & 0xFFL) << 8) | ((raf.read() & 0xFFL) << 16) | ((raf.read() & 0xFFL) << 24);
+    }
+
+    private static void extractZipEncrypted(File f, File outDir, java.util.Set<String> only, Result r, String password) throws Exception {
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r")) {
+            List<ZipCdEntry> entries = readCentralDir(raf);
+            for (ZipCdEntry e : entries) {
+                String name = e.name.replace('\\', '/');
+                if (only != null && !only.contains(e.name) && !only.contains(name)) continue;
+                if (e.uncompSize == 0 && name.endsWith("/")) { ensureDir(outDir, name, r); continue; }
+                File target = safeTarget(outDir, name);
+                if (target == null) { r.failed++; r.errors.add("Blocked: " + name); continue; }
+                ensureParent(target);
+                try (InputStream in = openZipEntry(raf, e, password);
+                     OutputStream out = new BufferedOutputStream(new FileOutputStream(target))) {
+                    long n = copy(in, out);
+                    r.files++; r.bytes += n;
+                } catch (Exception ex) { throw new IOException(name + ": " + ex.getMessage()); }
+            }
+        }
+    }
+
+    /** Open one entry (encrypted or not) from the central-directory metadata. */
+    private static InputStream openZipEntry(java.io.RandomAccessFile raf, ZipCdEntry e, String password) throws IOException {
+        long lo = e.localOffset;
+        if (u32(raf, lo) != 0x04034b50L) throw new IOException("Bad local header for " + e.name);
+        int nameLen = u16(raf, lo + 26), extraLen = u16(raf, lo + 28);
+        long dataOff = lo + 30 + nameLen + extraLen;
+
+        // WinZip AES extra field 0x9901 in the central entry?
+        byte[] aes = null;
+        for (int i = 0; i + 4 <= e.extra.length; ) {
+            int id = (e.extra[i] & 0xFF) | ((e.extra[i + 1] & 0xFF) << 8);
+            int len = (e.extra[i + 2] & 0xFF) | ((e.extra[i + 3] & 0xFF) << 8);
+            if (id == 0x9901 && len >= 7) {
+                aes = new byte[len];
+                System.arraycopy(e.extra, i + 4, aes, 0, len);
+                break;
+            }
+            i += 4 + len;
+        }
+
+        if (aes != null) {
+            // field data: version(2) vendor(2) strength(1) compressionMethod(2)
+            int strength = aes[4] & 0xFF;      // 1=AES-128, 2=AES-192, 3=AES-256
+            int method = (aes[5] & 0xFF) | ((aes[6] & 0xFF) << 8);
+            int keyLen = strength == 1 ? 16 : strength == 2 ? 24 : 32;
+            int saltLen = keyLen / 2;   // AE spec: 8/12/16 bytes for 128/192/256
+            byte[] salt = new byte[saltLen];
+            raf.seek(dataOff);
+            raf.readFully(salt);
+            byte[] pv = new byte[2];
+            raf.readFully(pv);
+            long encStart = dataOff + saltLen + 2;
+            long encLen = e.compSize - saltLen - 2 - 10; // 10 = HMAC-SHA1 auth code
+            byte[] enc = new byte[(int) encLen];
+            raf.seek(encStart);
+            raf.readFully(enc);
+            byte[] dk = pbkdf2Sha1(password, salt, 1000, keyLen * 2 + 2);
+            byte[] aesKey = new byte[keyLen];
+            System.arraycopy(dk, 0, aesKey, 0, keyLen);
+            byte[] plain = aesCtrDecrypt(aesKey, enc);
+            InputStream src = new ByteArrayInputStream(plain);
+            if (method == 8) src = new java.util.zip.InflaterInputStream(src, new java.util.zip.Inflater(true));
+            return src;
+        }
+
+        // ZipCrypto
+        byte[] comp = new byte[(int) e.compSize];
+        raf.seek(dataOff);
+        raf.readFully(comp);
+        ZipCrypto zc = new ZipCrypto(password);
+        int check = -1;
+        for (int i = 0; i < 12; i++) {
+            int d = zc.next(comp[i]) & 0xFF;
+            if (i == 11) check = d;
+        }
+        // check byte: high CRC byte, or high DOS-time byte when a data descriptor follows
+        int expect = (e.flags & 8) != 0 ? (u16(raf, lo + 8) >>> 8) & 0xFF : (int) ((e.crc >>> 24) & 0xFF);
+        if (check != expect) throw new IOException("Wrong password");
+        byte[] data = new byte[comp.length - 12];
+        for (int i = 0; i < data.length; i++) data[i] = (byte) zc.next(comp[i + 12]);
+        InputStream src = new ByteArrayInputStream(data);
+        if (e.method == 8) src = new java.util.zip.InflaterInputStream(src, new java.util.zip.Inflater(true));
+        return src;
+    }
+
+    private static byte[] pbkdf2Sha1(String password, byte[] salt, int iterations, int keyLen) throws IOException {
+        try {
+            javax.crypto.spec.PBEKeySpec spec = new javax.crypto.spec.PBEKeySpec(password.toCharArray(), salt, iterations, keyLen * 8);
+            javax.crypto.SecretKeyFactory f = javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA1");
+            return f.generateSecret(spec).getEncoded();
+        } catch (Exception e) {
+            throw new IOException("PBKDF2 failed: " + e.getMessage());
+        }
+    }
+
+    private static byte[] aesCtrDecrypt(byte[] key, byte[] data) throws IOException {
+        try {
+            // WinZip AES-CTR counts the 16-byte block little-endian, starting at 1 —
+            // javax.crypto's CTR is big-endian, so apply ECB to counter blocks ourselves.
+            javax.crypto.Cipher c = javax.crypto.Cipher.getInstance("AES/ECB/NoPadding");
+            // CTR keystream always uses the cipher's ENCRYPT direction, even when decrypting
+            c.init(javax.crypto.Cipher.ENCRYPT_MODE, new javax.crypto.spec.SecretKeySpec(key, "AES"));
+            byte[] out = new byte[data.length];
+            byte[] cb = new byte[16];
+            long block = 1;
+            for (int off = 0; off < data.length; off += 16, block++) {
+                // 128-bit little-endian counter; bytes 8-15 are 0 for any realistic block
+                // (8*i wraps mod 64 for i>=8 in Java, which corrupted the high half)
+                for (int i = 0; i < 8; i++) cb[i] = (byte) ((block >>> (8 * i)) & 0xFF);
+                for (int i = 8; i < 16; i++) cb[i] = 0;
+                byte[] ks = c.update(cb);
+                for (int i = 0; i < 16 && off + i < data.length; i++) out[off + i] = (byte) (data[off + i] ^ ks[i]);
+            }
+            return out;
+        } catch (Exception e) {
+            throw new IOException("AES failed: " + e.getMessage());
+        }
+    }
+
+    /** Classic PKZIP stream cipher. */
+    private static final class ZipCrypto {
+        private int k0 = 0x12345678, k1 = 0x23456789, k2 = 0x34567890;
+
+        ZipCrypto(String password) {
+            byte[] pw = password.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            for (byte b : pw) update(b); // keys seed with the raw password bytes
+        }
+
+        private void update(int b) {
+            k0 = crc32Step(k0, b);
+            k1 = (int) ((134775813L * ((k1 + (k0 & 0xFF)) & 0xFFFFFFFFL) + 1) & 0xFFFFFFFFL);
+            k2 = crc32Step(k2, (k1 >>> 24) & 0xFF);
+        }
+
+        private int crc32Step(int crc, int b) {
+            return (crc >>> 8) ^ CRC_TABLE[(crc ^ b) & 0xFF];
+        }
+
+        int next(byte b) {
+            int t = (k2 | 2) & 0xFFFF;
+            int ks = ((t * (t ^ 1)) >>> 8) & 0xFF;
+            int plain = (b & 0xFF) ^ ks;
+            update(plain); // keys advance with the plain byte
+            return plain;
+        }
+    }
+
+    private static final int[] CRC_TABLE = buildCrcTable();
+
+    private static int[] buildCrcTable() {
+        int[] t = new int[256];
+        for (int i = 0; i < 256; i++) {
+            int c = i;
+            for (int j = 0; j < 8; j++) c = (c & 1) != 0 ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+            t[i] = c;
+        }
+        return t;
     }
 
     private static void extractRar(File f, File outDir, java.util.Set<String> only, Result r, String password) throws Exception {
@@ -304,6 +635,58 @@ public final class Archives {
         }
     }
 
+    private static void extractAr(File f, File outDir, java.util.Set<String> only, Result r) throws Exception {
+        try (ArArchiveInputStream a = new ArArchiveInputStream(new BufferedInputStream(new FileInputStream(f)))) {
+            ArArchiveEntry e;
+            while ((e = a.getNextArEntry()) != null) {
+                if (only != null && !only.contains(e.getName())) continue;
+                if (e.isDirectory()) { ensureDir(outDir, e.getName(), r); continue; }
+                File target = safeTarget(outDir, e.getName());
+                if (target == null) { r.failed++; r.errors.add("Blocked: " + e.getName()); continue; }
+                ensureParent(target);
+                try (OutputStream out = new BufferedOutputStream(new FileOutputStream(target))) {
+                    r.bytes += copy(a, out);
+                    r.files++;
+                } catch (Exception ex) { throw new IOException(e.getName() + ": " + ex.getMessage()); }
+            }
+        }
+    }
+
+    private static void extractCpio(InputStream raw, File outDir, java.util.Set<String> only, Result r) throws Exception {
+        try (CpioArchiveInputStream c = new CpioArchiveInputStream(raw)) {
+            CpioArchiveEntry e;
+            while ((e = c.getNextCPIOEntry()) != null) {
+                if (only != null && !only.contains(e.getName())) continue;
+                if (e.isDirectory()) { ensureDir(outDir, e.getName(), r); continue; }
+                File target = safeTarget(outDir, e.getName());
+                if (target == null) { r.failed++; r.errors.add("Blocked: " + e.getName()); continue; }
+                ensureParent(target);
+                try (OutputStream out = new BufferedOutputStream(new FileOutputStream(target))) {
+                    r.bytes += copy(c, out);
+                    r.files++;
+                } catch (Exception ex) { throw new IOException(e.getName() + ": " + ex.getMessage()); }
+            }
+        }
+    }
+
+    private static void extractArj(File f, File outDir, java.util.Set<String> only, Result r) throws Exception {
+        try (ArjArchiveInputStream a = new ArjArchiveInputStream(new BufferedInputStream(new FileInputStream(f)))) {
+            ArjArchiveEntry e;
+            while ((e = a.getNextEntry()) != null) {
+                String name = e.getName().replace('\\', '/');
+                if (only != null && !only.contains(name)) continue;
+                if (e.isDirectory()) { ensureDir(outDir, name, r); continue; }
+                File target = safeTarget(outDir, name);
+                if (target == null) { r.failed++; r.errors.add("Blocked: " + name); continue; }
+                ensureParent(target);
+                try (OutputStream out = new BufferedOutputStream(new FileOutputStream(target))) {
+                    r.bytes += copy(a, out);
+                    r.files++;
+                } catch (Exception ex) { throw new IOException(name + ": " + ex.getMessage()); }
+            }
+        }
+    }
+
     private static void extractCompressed(File f, File outDir, java.util.Set<String> only, Result r) throws Exception {
         String base = stripCompressSuffix(f.getName());
         // tar inside?
@@ -311,6 +694,16 @@ public final class Archives {
         if (isTar) {
             extractTar(new TarArchiveInputStream(openCompressed(f)), outDir, only, r);
             return;
+        }
+        // cpio inside (e.g. .cpio.gz)?
+        try (InputStream probe = openCompressed(f)) {
+            byte[] head = new byte[6];
+            int got = 0, n;
+            while (got < head.length && (n = probe.read(head, got, head.length - got)) > 0) got += n;
+            if (got == 6 && head[0] == '0' && head[1] == '7' && head[2] == '0' && head[3] == '7') {
+                extractCpio(openCompressed(f), outDir, only, r);
+                return;
+            }
         }
         if (only != null && !only.contains(base)) return;
         File target = safeTarget(outDir, base);
@@ -396,7 +789,16 @@ public final class Archives {
     }
 
     /** Formats the compress dialog offers, in order. */
-    public static final String[] COMPRESS_FORMATS = {"7z", "zip", "tar", "tar.gz", "tar.bz2", "tar.xz"};
+    public static final String[] COMPRESS_FORMATS = {"7z", "zip", "tar", "tar.gz", "tar.bz2", "tar.xz",
+                                                     "gz", "bz2", "xz", "lzma", "lz4"};
+
+    /** Single-stream compressors: one file compresses directly, several files get a tar wrapper. */
+    public static final String[] SINGLE_COMPRESSORS = {"gz", "bz2", "xz", "lzma", "lz4"};
+
+    public static boolean isSingleCompressor(String fmt) {
+        for (String s : SINGLE_COMPRESSORS) if (s.equals(fmt)) return true;
+        return false;
+    }
 
     /**
      * Compress src into dest. Directories are walked recursively. Returns the number
@@ -408,9 +810,65 @@ public final class Archives {
         if ("7z".equals(o.format)) count = write7z(src, dest, o, cb);
         else if ("zip".equals(o.format)) count = writeZip(src, dest, o, cb);
         else if (o.format.startsWith("tar")) count = writeTar(src, dest, o, cb);
+        else if (isSingleCompressor(o.format)) count = writeCompressed(src, dest, o, cb);
         else throw new IOException("Unknown format: " + o.format);
         if (o.splitBytes > 0) splitIntoVolumes(dest, o.splitBytes);
         return count;
+    }
+
+    /**
+     * One file goes straight through the compressor; a directory or several files
+     * are tarred first (into dest, which the caller must name *.tar.<ext> in that case).
+     */
+    private static int writeCompressed(List<File> src, File dest, CompressOpts o, CompressProgress cb) throws Exception {
+        int count = 0;
+        if (src.size() == 1 && !src.get(0).isDirectory()) {
+            try (InputStream in = new BufferedInputStream(new FileInputStream(src.get(0)));
+                 OutputStream out = compressorStream(dest, o.format, o.level)) {
+                byte[] buf = new byte[256 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            }
+            count = 1;
+            if (cb != null) cb.onFile(1, dest.length());
+            return count;
+        }
+        // tar first, then compress the tar into dest
+        File tmp = new File(dest.getParentFile(), dest.getName() + ".tar-tmp");
+        try {
+            CompressOpts plain = new CompressOpts();
+            plain.format = "tar";
+            count = writeTar(src, tmp, plain, cb);
+            try (InputStream in = new BufferedInputStream(new FileInputStream(tmp));
+                 OutputStream out = compressorStream(dest, o.format, o.level)) {
+                byte[] buf = new byte[256 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            }
+        } finally {
+            tmp.delete();
+        }
+        return count;
+    }
+
+    private static OutputStream compressorStream(File dest, String fmt, int level) throws IOException {
+        OutputStream raw = new BufferedOutputStream(new FileOutputStream(dest), 256 * 1024);
+        try {
+            if (fmt.equals("gz")) return new GzipCompressorOutputStream(raw);
+            if (fmt.equals("bz2")) return new BZip2CompressorOutputStream(raw);
+            if (fmt.equals("xz")) {
+                LZMA2Options lz = new LZMA2Options();
+                lz.setPreset(level <= 0 ? 0 : Math.min(9, level));
+                return new XZOutputStream(raw, lz);
+            }
+            if (fmt.equals("lzma")) return new LZMACompressorOutputStream(raw); // level defaults apply
+            if (fmt.equals("lz4")) return new FramedLZ4CompressorOutputStream(raw);
+            raw.close();
+            throw new IOException("Unknown compressor: " + fmt);
+        } catch (IOException e) {
+            raw.close();
+            throw e;
+        }
     }
 
     private static int write7z(List<File> src, File dest, CompressOpts o, CompressProgress cb) throws Exception {
@@ -543,17 +1001,23 @@ public final class Archives {
         return count;
     }
 
-    private static InputStream openCompressed(File f) throws IOException {        String e = ext(f);
+    private static InputStream openCompressed(File f) throws IOException {
+        String e = ext(f);
         if (e.equals("gz") || e.equals("tgz")) return new GzipCompressorInputStream(new BufferedInputStream(new FileInputStream(f)), true);
         if (e.equals("bz2")) return new BZip2CompressorInputStream(new BufferedInputStream(new FileInputStream(f)), true);
         if (e.equals("xz")) return new XZInputStream(new BufferedInputStream(new FileInputStream(f)));
+        if (e.equals("lzma")) return new LZMACompressorInputStream(new BufferedInputStream(new FileInputStream(f)));
+        if (e.equals("lz4")) return new FramedLZ4CompressorInputStream(new BufferedInputStream(new FileInputStream(f)));
+        if (e.equals("sz")) return new FramedSnappyCompressorInputStream(new BufferedInputStream(new FileInputStream(f)));
+        if (e.equals("z")) return new ZCompressorInputStream(new BufferedInputStream(new FileInputStream(f)));
         return new BufferedInputStream(new FileInputStream(f));
     }
 
     private static String stripCompressSuffix(String name) {
         String n = name;
         String lower = n.toLowerCase(Locale.US);
-        for (String s : new String[]{".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".gz", ".bz2", ".xz"}) {
+        for (String s : new String[]{".tar.gz", ".tar.bz2", ".tar.xz", ".tar.lzma", ".tar.lz4", ".tgz",
+                                     ".gz", ".bz2", ".xz", ".lzma", ".lz4", ".sz", ".z"}) {
             if (lower.endsWith(s)) return n.substring(0, n.length() - s.length()) + (s.startsWith(".tar") || s.equals(".tgz") ? ".tar" : "");
         }
         return n;

@@ -23,8 +23,10 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.StatFs;
 import android.provider.Settings;
+import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.util.LruCache;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -1276,6 +1278,12 @@ public class MainActivity extends Activity {
     }
 
     private String defaultArchiveName(List<File> src, String fmt) {
+        if (Archives.isSingleCompressor(fmt)) {
+            if (src.size() == 1 && !src.get(0).isDirectory()) return src.get(0).getName() + "." + fmt;
+            // several files or a folder: the engine tars first, so keep the .tar in the name
+            File d = currentDir != null ? currentDir : Environment.getExternalStorageDirectory();
+            return d.getName() + ".tar." + fmt;
+        }
         if (src.size() == 1) {
             File f = src.get(0);
             if (f.isDirectory()) return f.getName() + "." + fmt;
@@ -1290,6 +1298,10 @@ public class MainActivity extends Activity {
     private void extractArchive(final File f, final File target, final String password) {
         final ProgressDialog pd = busy("Extracting…");
         new Thread(() -> {
+            // test the archive first: an encrypted one prompts before anything is written
+            boolean enc = false;
+            try { enc = Archives.isEncrypted(f); } catch (Throwable ignored) { }
+            final boolean encDetected = enc;
             final Archives.Result r = Archives.extract(f, target, null, password);
             runOnUiThread(() -> {
                 dismiss(pd);
@@ -1298,7 +1310,10 @@ public class MainActivity extends Activity {
                     String el = e.toLowerCase(Locale.US);
                     if (el.contains("passwordrequired") || el.contains("password") || el.contains("encrypted")) needPw = true;
                 }
-                if (needPw && password == null && r.files == 0) { askArchivePassword(f, target); return; }
+                if ((encDetected || needPw) && r.files == 0) {
+                    askArchivePassword(f, target, password != null);
+                    return;
+                }
                 if (r.files == 0 && r.dirs == 0 && r.failed > 0) {
                     toast("Extract failed: " + (r.errors.isEmpty() ? "error" : r.errors.get(0)));
                 } else {
@@ -1309,11 +1324,11 @@ public class MainActivity extends Activity {
         }).start();
     }
 
-    private void askArchivePassword(final File f, final File target) {
+    private void askArchivePassword(final File f, final File target, final boolean retry) {
         final EditText input = new EditText(this);
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         input.setHint("Archive password");
-        new AlertDialog.Builder(this).setTitle("Password required")
+        new AlertDialog.Builder(this).setTitle(retry ? "Wrong password" : "Password required")
                 .setMessage(f.getName() + " is encrypted. Enter the password to extract.")
                 .setView(input)
                 .setPositiveButton("Extract", (d, w) -> extractArchive(f, target, input.getText().toString()))
@@ -1441,10 +1456,24 @@ public class MainActivity extends Activity {
         if (src.size() <= 1) sep.setText("Create separate archive  (needs several files)");
         box.addView(sep);
 
-        // encryption only exists in 7z; hide the row for other formats
+        // encryption only exists in 7z; hide the row for other formats.
+        // The name follows the format until the user edits it.
+        final boolean[] nameEdited = {false};
+        final boolean[] updatingName = {false};
+        name.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void afterTextChanged(Editable s) { nameEdited[0] = !updatingName[0]; }
+        });
         fmt.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
-                encRow.setVisibility("7z".equals(Archives.COMPRESS_FORMATS[pos]) ? View.VISIBLE : View.GONE);
+                String f2 = Archives.COMPRESS_FORMATS[pos];
+                encRow.setVisibility("7z".equals(f2) ? View.VISIBLE : View.GONE);
+                if (!nameEdited[0]) {
+                    updatingName[0] = true;
+                    name.setText(defaultArchiveName(src, f2));
+                    updatingName[0] = false;
+                }
             }
             @Override public void onNothingSelected(AdapterView<?> p) { }
         });

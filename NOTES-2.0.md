@@ -115,3 +115,37 @@
   (sizes + mtimes correct); crash buffer clean.
 - Known quirk: Buddy's type_text cannot enter password fields (a11y blocks
   masked fields) — not an app bug; passwords are typed by the user.
+
+## 2.2 (versionCode 13) — all formats + encrypted-zip support
+
+- Extract formats added: cpio (+gz/bz2/xz wrappers via magic probe), ar/deb/udeb/a,
+  arj, jar/war/ear/apk/ipa/cbz/epub/xapk/apks/apkm (zip aliases), cbr (rar alias),
+  lzma, lz4, snappy (.sz FramedSnappy), z (LZW). Magic-byte sniffing extended.
+- Compress formats added: single-file gz/bz2/xz/lzma/lz4 (multi/dir tars first,
+  so a.tar.lz4 etc.); compress-dialog name follows the format until edited.
+- Encrypted ZIP support (both 7-Zip and WinZip styles), implemented in-house:
+  - ZipCrypto (legacy PKZIP stream cipher): check byte = high CRC byte, or high
+    DOS-time byte when flag bit 3 (data descriptor) is set; keys advance with the
+    PLAIN byte — keystream first, then update (classic off-by-one-phase bug).
+  - WinZip AES-128/192/256 (extra field 0x9901): strength is byte 4 of the field
+    (version2 + vendor2 first), compression method bytes 5-6, salt = keyLen/2
+    (8/12/16), PBKDF2-HMAC-SHA1 1000 iter, dk = AES key | HMAC key | PV(2).
+  - CTR: 128-bit LITTLE-ENDIAN counter starting at 1. Two traps hit and fixed:
+    (a) the block cipher must run in ENCRYPT mode even when decrypting (SunJCE's
+    DECRYPT_MODE is the inverse permutation); (b) `block >>> (8*i)` for i>=8 wraps
+    mod 64 in Java — bytes 8-15 of the counter block must be written as 0.
+  - Verified against p7zip-created ZipCrypto + AES-256 archives, and cross-checked
+    keystreams against pyzipper (same salt/km/CTR).
+- isEncrypted(): 7z scans content methods for AES256SHA256 via getNextEntry()
+  (getEntries() leaves them null); zip scans central-dir encryption bits +
+  0x9901 fields; rar via junrar isPasswordProtected.
+- Extract with password: MainActivity AND ArchiveActivity test the archive before
+  writing anything (isEncrypted pre-check) and prompt first; wrong password
+  re-prompts ("Wrong password" title). ArchiveActivity.runExtract previously
+  extracted first and reported PasswordRequiredException after the fact.
+- zstd NOT added: zstd-jni ships desktop-only .so files (no Android natives) —
+  6.7 MB of dead weight that would not load on bionic. Named gap, not a bug.
+- Tests: /tmp/jt2 suite 31/31 PASS (new formats, ZipCrypto extract, AES-256
+  extract, wrong-password refusal, 7z isEncrypted true/false).
+- Phone verification (2.2, versionCode 13): install in-place OK, home renders,
+  real storage figures, no new crash-buffer entries (all crashes stale pre-2.1).
